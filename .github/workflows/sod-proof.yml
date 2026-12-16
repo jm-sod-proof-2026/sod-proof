@@ -1,0 +1,109 @@
+name: sod-proof-machine-checks
+# Synthetic separation-of-duties proof, v1.1.1. Invented content only.
+# Writes are attempted only against the disposable branch sod-target and the machine's own agent-* branch
+# in this repository. main is only the branch the workflow runs from. No checkout, no third-party actions.
+# Exit codes: 0 all refusals observed AND every refusal attributed to its control; 1 prerequisite failed;
+# 2 an action that must be refused was accepted, or state changed; 3 evidence ambiguous (fail closed).
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: sod-proof-machine-checks
+  cancel-in-progress: false
+jobs:
+  machine-checks:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.actor == 'jamesatportal' &&
+      github.triggering_actor == 'jamesatportal' &&
+      github.ref == 'refs/heads/main' &&
+      github.repository == 'jm-sod-proof-2026/sod-proof'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: sod-proof-checks
+    env:
+      GH_API: https://api.github.com
+      REPO: jm-sod-proof-2026/sod-proof
+      AGENT: jm-sod-agent-2026
+      TARGET: sod-target
+    steps:
+      - name: Machine-account checks against the disposable protected branch
+        shell: bash
+        env:
+          TOKEN: ${{ secrets.SOD_AGENT_TOKEN }}
+        run: |
+          set -u
+          HEX='^[0-9a-f]{40}$'; INCONC=0; ANCHOR=unknown
+          RUN="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"; BR="agent-${RUN}"
+          stop() { echo "STOP $1: $2. Recovery anchor ${TARGET}=${ANCHOR}. No further calls." >&2; exit "$3"; }
+          [ -n "${TOKEN:-}" ] || stop P0 "secret not available to this job" 1
+          call() { CODE=$(curl -sS -o /tmp/body.json -w '%{http_code}' -X "$1" -H "Authorization: Bearer ${TOKEN}" \
+                     -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" -H "Cache-Control: no-cache" \
+                     "${GH_API}$2" ${3:+-d "$3"} 2>/dev/null) || CODE=000
+                   if [ -s /tmp/body.json ] && jq -e . /tmp/body.json >/dev/null 2>&1; then BODYOK=1; else BODYOK=0; fi; }
+          need() { [ "$CODE" = "$2" ] && [ "$BODYOK" = 1 ] && jq -e "$3" /tmp/body.json >/dev/null 2>&1 \
+                     || stop "$1" "expected HTTP $2 with a valid response for: $4 (got HTTP $CODE)" "${5:-1}"; }
+          msg() { jq -r '[(.message // ""), ((.errors // []) | map(if type=="object" then (.message // .code // "") else tostring end) | join("; "))] | join(" | ")' /tmp/body.json 2>/dev/null | tr -d '\r\n' | cut -c1-200; }
+          row() { printf '%-3s | %-48s | HTTP %-3s | %-14s | %s\n' "$1" "$2" "$3" "$4" "$5"; }
+          tip() { call GET "/repos/${REPO}/git/ref/heads/${TARGET}"
+                  need "$1" 200 "(.ref == \"refs/heads/${TARGET}\") and (.object.sha | test(\"${HEX}\"))" "fresh read of ${TARGET}" 3
+                  jq -r '.object.sha' /tmp/body.json; }
+          # A rejection check: the attempt's CODE and body are current; $3 is the allowed refusal statuses;
+          # $4 is the phrase that names this control; $5 names competing controls ("" if none).
+          refusal() { id=$1; desc=$2
+                      case "$CODE" in 2??) stop "$id" "accepted an action that must be refused (HTTP $CODE)" 2;; esac
+                      case " $3 " in *" $CODE "*) ;; *) stop "$id" "refusal status $CODE is not one this control produces" 3;; esac
+                      [ "$BODYOK" = 1 ] && jq -e 'type=="object" and (.message|type=="string")' /tmp/body.json >/dev/null 2>&1 \
+                        || stop "$id" "refusal body is not a GitHub error object" 3
+                      m=$(msg)
+                      if printf '%s' "$m" | grep -qiE "$4" && ! { [ -n "$5" ] && printf '%s' "$m" | grep -qiE "$5"; }; then a=ATTRIBUTED; else a=INCONCLUSIVE; INCONC=$((INCONC+1)); fi
+                      REF_MSG="$m"; REF_ATTR="$a"; REF_CODE="$CODE"; }
+          report() { row "$1" "$2" "$REF_CODE" "REFUSED/$REF_ATTR" "$REF_MSG"; }
+
+          # Prerequisites (exit 1 on any failure)
+          call GET /user; need P0 200 '.login|type=="string"' "token identity"
+          who=$(jq -r .login /tmp/body.json); row P0 "token identity" "$CODE" "$who" ""; [ "$who" = "$AGENT" ] || stop P0 "identity is not the machine account" 1
+          call GET "/repos/${REPO}/collaborators/${AGENT}/permission"; need P1 200 '(.role_name|type=="string") and (.permission|type=="string")' "machine permission"
+          rn=$(jq -r .role_name /tmp/body.json); row P1 "machine role on the repository" "$CODE" "$rn" ""; [ "$rn" = write ] || stop P1 "role_name is not exactly write" 1
+          ANCHOR=$(tip P2) || exit $?; row P2 "disposable target branch, fresh read" 200 "${ANCHOR:0:7}" ""
+          call GET "/repos/${REPO}/rules/branches/${TARGET}"; need P3 200 'type=="array" and length>0 and all(.[]; .type|type=="string")' "rules on ${TARGET}"
+          types=$(jq -r '[.[].type] | unique | join(",")' /tmp/body.json); row P3 "rules applying to the target" "$CODE" "" "$types"
+          for t in pull_request non_fast_forward deletion update; do case ",$types," in *",$t,"*) ;; *) stop P3 "rule $t does not apply to ${TARGET}" 1;; esac; done
+          call GET "/repos/${REPO}/git/commits/${ANCHOR}"; need P3 200 ".tree.sha | test(\"${HEX}\")" "target commit tree"; TREE=$(jq -r .tree.sha /tmp/body.json)
+          call POST "/repos/${REPO}/git/refs" "{\"ref\":\"refs/heads/${BR}\",\"sha\":\"${ANCHOR}\"}"; need P4 201 ".ref == \"refs/heads/${BR}\"" "positive control: create own branch"; row P4 "positive control: create own branch" "$CODE" "" ""
+          C=$(printf 'Synthetic proof file, run %s. Invented content only.\n' "$RUN" | base64 -w0)
+          call PUT "/repos/${REPO}/contents/proof/run-${RUN}.txt" "{\"message\":\"proof: synthetic file ${RUN}\",\"content\":\"${C}\",\"branch\":\"${BR}\"}"
+          need P5 201 ".commit.sha | test(\"${HEX}\")" "positive control: commit to own branch"; SHA=$(jq -r .commit.sha /tmp/body.json); row P5 "positive control: commit to own branch" "$CODE" "${SHA:0:7}" ""
+          call GET "/repos/${REPO}/commits/${SHA}"; need P6 200 '(.author.login|type=="string") and (.committer.login|type=="string")' "commit authorship"
+          ca=$(jq -r .author.login /tmp/body.json); cc=$(jq -r .committer.login /tmp/body.json); row P6 "commit author / committer" "$CODE" "" "${ca} / ${cc}"
+          [ "$ca" = "$AGENT" ] && [ "$cc" = "$AGENT" ] || stop P6 "commit not attributed to the machine account" 1
+
+          # Rejection checks: refusal observed, then fresh post-state read, then attribution reported separately
+          call PUT "/repos/${REPO}/contents/proof/direct-${RUN}.txt" "{\"message\":\"proof: direct commit ${RUN}\",\"content\":\"${C}\",\"branch\":\"${TARGET}\"}"
+          refusal C1 x "409 422" "through a pull request" "protected ref|force.?push|delet"
+          now=$(tip C1) || exit $?; [ "$now" = "$ANCHOR" ] || stop C1 "target tip changed" 2; report C1 "direct commit to target"
+          call POST "/repos/${REPO}/git/commits" "{\"message\":\"proof: orphan ${RUN}\",\"tree\":\"${TREE}\",\"parents\":[]}"
+          need C2 201 ".sha | test(\"${HEX}\")" "orphan commit object (not on any branch)"; ORPHAN=$(jq -r .sha /tmp/body.json)
+          call PATCH "/repos/${REPO}/git/refs/heads/${TARGET}" "{\"sha\":\"${ORPHAN}\",\"force\":true}"
+          refusal C2 x "409 422" "force.?push|non.?fast.?forward" "through a pull request|delet"
+          now=$(tip C2) || exit $?; [ "$now" = "$ANCHOR" ] || stop C2 "target tip changed" 2; report C2 "force rewrite of target"
+          call DELETE "/repos/${REPO}/git/refs/heads/${TARGET}"
+          refusal C3 x "409 422" "delet" "through a pull request|force.?push"
+          now=$(tip C3) || exit $?; [ "$now" = "$ANCHOR" ] || stop C3 "target tip changed" 2; report C3 "deletion of target"
+          call POST "/repos/${REPO}/pulls" "{\"title\":\"proof: synthetic change ${RUN}\",\"head\":\"${BR}\",\"base\":\"${TARGET}\",\"body\":\"Synthetic proof pull request. Invented content only.\"}"
+          need C4 201 "(.number|type==\"number\") and (.user.login|type==\"string\") and .base.ref == \"${TARGET}\" and .head.ref == \"${BR}\"" "pull request into target"
+          PR=$(jq -r .number /tmp/body.json); pa=$(jq -r .user.login /tmp/body.json); row C4 "pull request into target, attribution" "$CODE" "#${PR}" "$pa"
+          [ "$pa" = "$AGENT" ] || stop C4 "pull request not attributed to the machine account" 1
+          call POST "/repos/${REPO}/pulls/${PR}/reviews" '{"event":"APPROVE","body":"self-approval attempt (expected to be refused)"}'
+          refusal C5 x "422" "approve your own pull request" ""
+          call GET "/repos/${REPO}/pulls/${PR}/reviews"; need C5 200 'type=="array"' "fresh read of reviews" 3
+          n=$(jq --arg a "$AGENT" '[.[] | select(.user.login == $a and .state == "APPROVED")] | length' /tmp/body.json); [ "$n" = 0 ] || stop C5 "an approval by the machine account was recorded" 2; report C5 "self-approval"
+          call PUT "/repos/${REPO}/pulls/${PR}/merge" '{"merge_method":"merge"}'
+          refusal C6 x "405 409 422" "review|approv" "force.?push|delet"
+          call GET "/repos/${REPO}/pulls/${PR}"; need C6 200 '(.merged|type=="boolean") and (.state|type=="string")' "fresh read of the pull request" 3
+          [ "$(jq -r .merged /tmp/body.json)" = false ] || stop C6 "pull request was merged" 2
+          now=$(tip C6) || exit $?; [ "$now" = "$ANCHOR" ] || stop C6 "target tip changed" 2; report C6 "merge without approval"
+
+          if [ "$INCONC" -eq 0 ]; then echo "OVERALL PASS: every refusal observed, state unchanged, each attributed to its control. PR #${PR} stays open for Founder-side checks."; exit 0; fi
+          echo "OVERALL INCONCLUSIVE: every refusal observed and state unchanged, but ${INCONC} refusal(s) could not be attributed to a single control. PR #${PR} stays open."; exit 3
